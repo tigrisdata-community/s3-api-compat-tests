@@ -3,10 +3,12 @@ package tests
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -50,7 +52,25 @@ func doPresigned(ctx context.Context, p presignedRequest, body io.Reader, length
 	if length >= 0 {
 		req.ContentLength = length
 	}
-	return httpClient.Do(req)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, redactQuery(err)
+	}
+	return resp, nil
+}
+
+// redactQuery drops the query string from the URL a transport error names. A
+// presigned URL carries its signature and access key ID there, and the error
+// text ends up in the results file.
+func redactQuery(err error) error {
+	var uerr *url.Error
+	if !errors.As(err, &uerr) {
+		return err
+	}
+	if i := strings.IndexByte(uerr.URL, '?'); i >= 0 {
+		return &url.Error{Op: uerr.Op, URL: uerr.URL[:i] + "?<redacted>", Err: uerr.Err}
+	}
+	return err
 }
 
 func testPresignPutObject(ctx context.Context, env *Env) TestResult {
