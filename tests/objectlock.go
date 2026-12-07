@@ -660,12 +660,47 @@ func waitPast(ctx context.Context, until time.Time) {
 	}
 }
 
-// complianceCleanup waits for the retention that ends at *until to end, then
-// removes every version of key. until is a pointer so that a test that
-// extends the retention moves the wait with it.
+// complianceCleanup removes every version of key. A version whose COMPLIANCE
+// retention is still running survives the first attempt, and only then does
+// the cleanup wait for the retention that ends at *until to end and try again,
+// so a test that failed before it locked anything does not wait. until is a
+// pointer so that a test that extends the retention moves the wait with it.
 func complianceCleanup(ctx context.Context, env *Env, key string, until *time.Time) {
+	lockCleanup(ctx, env, key)
+	if !keyHasVersions(ctx, env, key) {
+		return
+	}
 	waitPast(ctx, *until)
 	lockCleanup(ctx, env, key)
+}
+
+// keyHasVersions reports whether the lock bucket still holds a version of
+// key. A listing that fails counts as yes, so that the cleanup waits.
+func keyHasVersions(ctx context.Context, env *Env, key string) bool {
+	out, err := env.Client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+		Bucket: aws.String(env.LockBucket), Prefix: aws.String(key),
+	})
+	if err != nil {
+		return true
+	}
+	for _, v := range out.Versions {
+		if aws.ToString(v.Key) == key {
+			return true
+		}
+	}
+	return false
+}
+
+// retentionRuns returns nil while the retention that ends at until has more
+// than a few seconds left. Otherwise it returns an error result: a refusal
+// check made that late says nothing about the provider, because a correct
+// provider may by then allow the delete.
+func retentionRuns(until time.Time) *TestResult {
+	if time.Until(until) > 3*time.Second {
+		return nil
+	}
+	r := Error("the run was too slow: the COMPLIANCE retention was about to end before the check was made")
+	return &r
 }
 
 // deleteAfterRetention deletes a version whose COMPLIANCE retention has ended
@@ -813,6 +848,7 @@ func testDeleteObjectComplianceLocked(ctx context.Context, env *Env) TestResult 
 	if err != nil {
 		return Error("setup: " + err.Error())
 	}
+	until = retainFor(complianceWindow)
 	if err := setCompliance(ctx, env, key, v, until, false); err != nil {
 		return Error("setup: PutObjectRetention with COMPLIANCE: " + err.Error())
 	}
@@ -820,6 +856,9 @@ func testDeleteObjectComplianceLocked(ctx context.Context, env *Env) TestResult 
 		in := &s3.DeleteObjectInput{Bucket: aws.String(env.LockBucket), Key: aws.String(key), VersionId: aws.String(v)}
 		if bypass {
 			in.BypassGovernanceRetention = aws.Bool(true)
+		}
+		if r := retentionRuns(until); r != nil {
+			return *r
 		}
 		_, err := env.Client.DeleteObject(ctx, in)
 		what := fmt.Sprintf("DeleteObject of a version under COMPLIANCE retention (bypass=%v)", bypass)
@@ -835,6 +874,12 @@ func testDeleteObjectComplianceLocked(ctx context.Context, env *Env) TestResult 
 	}
 	if !aws.ToBool(out.DeleteMarker) {
 		return Fail("DeleteObject without a version id on a locked object did not report a delete marker")
+	}
+	_, err = env.Client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(env.LockBucket), Key: aws.String(key),
+	})
+	if r := expectFailure(err, "HeadObject of the key after the delete marker", 404); r.Status != StatusPass {
+		return r
 	}
 	if ok, err := versionExists(ctx, env, key, v); err != nil || !ok {
 		return Fail(fmt.Sprintf("the locked version is not readable after the deletes (exists=%v, err=%v)", ok, err))
@@ -856,8 +901,12 @@ func testDeleteObjectsComplianceLocked(ctx context.Context, env *Env) TestResult
 	if err != nil {
 		return Error("setup: " + err.Error())
 	}
+	until = retainFor(complianceWindow)
 	if err := setCompliance(ctx, env, key, v, until, false); err != nil {
 		return Error("setup: PutObjectRetention with COMPLIANCE: " + err.Error())
+	}
+	if r := retentionRuns(until); r != nil {
+		return *r
 	}
 	out, err := env.Client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
 		Bucket:                    aws.String(env.LockBucket),
