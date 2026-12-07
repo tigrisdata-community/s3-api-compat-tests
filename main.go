@@ -194,27 +194,46 @@ func runProvider(ctx context.Context, p *Provider) ProviderReport {
 
 // releaseLockedVersions deletes every version of an object lock bucket that
 // the tests left behind: it turns a legal hold off and deletes with the
-// governance bypass. The tests only ever set GOVERNANCE retention, which the
-// bucket owner may bypass.
+// governance bypass. A COMPLIANCE retention cannot be bypassed, and the tests
+// keep theirs to seconds, so a version that will not delete is tried again
+// until lockedVersionWait has passed.
 func releaseLockedVersions(ctx context.Context, client *s3.Client, bucket string) {
-	paginator := s3.NewListObjectVersionsPaginator(client, &s3.ListObjectVersionsInput{Bucket: aws.String(bucket)})
-	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
+	deadline := time.Now().Add(lockedVersionWait)
+	for {
+		left := 0
+		paginator := s3.NewListObjectVersionsPaginator(client, &s3.ListObjectVersionsInput{Bucket: aws.String(bucket)})
+		for paginator.HasMorePages() {
+			page, err := paginator.NextPage(ctx)
+			if err != nil {
+				return
+			}
+			for _, v := range page.Versions {
+				_, _ = client.PutObjectLegalHold(ctx, &s3.PutObjectLegalHoldInput{
+					Bucket: aws.String(bucket), Key: v.Key, VersionId: v.VersionId,
+					LegalHold: &types.ObjectLockLegalHold{Status: types.ObjectLockLegalHoldStatusOff},
+				})
+				if _, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{
+					Bucket: aws.String(bucket), Key: v.Key, VersionId: v.VersionId,
+					BypassGovernanceRetention: aws.Bool(true),
+				}); err != nil {
+					left++
+				}
+			}
+		}
+		if left == 0 || time.Now().After(deadline) {
 			return
 		}
-		for _, v := range page.Versions {
-			_, _ = client.PutObjectLegalHold(ctx, &s3.PutObjectLegalHoldInput{
-				Bucket: aws.String(bucket), Key: v.Key, VersionId: v.VersionId,
-				LegalHold: &types.ObjectLockLegalHold{Status: types.ObjectLockLegalHoldStatusOff},
-			})
-			_, _ = client.DeleteObject(ctx, &s3.DeleteObjectInput{
-				Bucket: aws.String(bucket), Key: v.Key, VersionId: v.VersionId,
-				BypassGovernanceRetention: aws.Bool(true),
-			})
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
 		}
 	}
 }
+
+// lockedVersionWait is how long the runner waits for a COMPLIANCE retention a
+// test left behind to end. The tests set one for well under a minute.
+const lockedVersionWait = 90 * time.Second
 
 func cleanupBucket(ctx context.Context, client *s3.Client, bucket string) {
 	// Delete all object versions and delete markers first. Versioned buckets

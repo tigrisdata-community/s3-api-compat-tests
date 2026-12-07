@@ -14,9 +14,11 @@ import (
 // ObjectLockTests run against env.LockBucket, a bucket the runner created with
 // S3 Object Lock enabled. They skip when the runner could not create one.
 //
-// Every retention the tests set is GOVERNANCE, which the bucket owner may
-// bypass, so each test can delete what it locked. COMPLIANCE retention cannot
-// be removed before it runs out and is not exercised.
+// The GOVERNANCE tests delete what they locked with the bypass. Nothing removes
+// a COMPLIANCE retention before it ends, so the COMPLIANCE tests keep it to
+// complianceWindow and wait for it to end before they delete the version. The
+// one retention that cannot be that short, a bucket default (one day at the
+// least), is set on a bucket of its own that no object is ever written to.
 func ObjectLockTests() []TestDef {
 	return []TestDef{
 		{"GetObjectLockConfiguration", "object-lock", testGetObjectLockConfiguration},
@@ -32,6 +34,12 @@ func ObjectLockTests() []TestDef {
 		{"PutObjectLegalHold", "object-lock", testPutObjectLegalHold},
 		{"DeleteObject_LegalHold", "object-lock", testDeleteObjectLegalHold},
 		{"PutObjectLockConfiguration_DefaultRetention", "object-lock", testPutObjectLockConfigurationDefaultRetention},
+		{"PutObjectRetention_Compliance", "object-lock", testPutObjectRetentionCompliance},
+		{"PutObjectRetention_ComplianceNoWeaken", "object-lock", testPutObjectRetentionComplianceNoWeaken},
+		{"PutObject_ComplianceHeaders", "object-lock", testPutObjectComplianceHeaders},
+		{"DeleteObject_ComplianceLocked", "object-lock", testDeleteObjectComplianceLocked},
+		{"DeleteObjects_ComplianceLocked", "object-lock", testDeleteObjectsComplianceLocked},
+		{"PutObjectLockConfiguration_ComplianceDefault", "object-lock", testPutObjectLockConfigurationComplianceDefault},
 	}
 }
 
@@ -82,8 +90,14 @@ func setLegalHold(ctx context.Context, env *Env, key, versionId string, status t
 	return err
 }
 
-// checkRetention reads the retention of a version back and compares it.
+// checkRetention reads the GOVERNANCE retention of a version back and compares it.
 func checkRetention(ctx context.Context, env *Env, key, versionId string, until time.Time) TestResult {
+	return checkRetentionMode(ctx, env, key, versionId, types.ObjectLockRetentionModeGovernance, until)
+}
+
+// checkRetentionMode reads the retention of a version back and compares its
+// mode and date.
+func checkRetentionMode(ctx context.Context, env *Env, key, versionId string, mode types.ObjectLockRetentionMode, until time.Time) TestResult {
 	out, err := env.Client.GetObjectRetention(ctx, &s3.GetObjectRetentionInput{
 		Bucket: aws.String(env.LockBucket), Key: aws.String(key), VersionId: aws.String(versionId),
 	})
@@ -93,8 +107,8 @@ func checkRetention(ctx context.Context, env *Env, key, versionId string, until 
 	if out.Retention == nil {
 		return Fail("GetObjectRetention returned no retention")
 	}
-	if out.Retention.Mode != types.ObjectLockRetentionModeGovernance {
-		return Fail(fmt.Sprintf("retention mode %q, want GOVERNANCE", out.Retention.Mode))
+	if out.Retention.Mode != mode {
+		return Fail(fmt.Sprintf("retention mode %q, want %s", out.Retention.Mode, mode))
 	}
 	got := aws.ToTime(out.Retention.RetainUntilDate).UTC().Truncate(time.Second)
 	if !got.Equal(until) {
@@ -608,6 +622,316 @@ func testPutObjectLockConfigurationDefaultRetention(ctx context.Context, env *En
 		lo, hi := start.Add(24*time.Hour-time.Minute), time.Now().Add(24*time.Hour+time.Minute)
 		if until.Before(lo) || until.After(hi) {
 			return Fail(fmt.Sprintf("retain until %s, want one day after the write", until.UTC().Format(time.RFC3339)))
+		}
+		return Pass()
+	})
+}
+
+// --- COMPLIANCE ---
+
+// complianceWindow is how long a COMPLIANCE retention set by a test lasts.
+// Nothing removes one before it ends, so it is kept to seconds, and long
+// enough that the date is still in the future on a provider whose clock runs
+// a little ahead of ours.
+const complianceWindow = 30 * time.Second
+
+func setCompliance(ctx context.Context, env *Env, key, versionId string, until time.Time, bypass bool) error {
+	in := &s3.PutObjectRetentionInput{
+		Bucket: aws.String(env.LockBucket), Key: aws.String(key), VersionId: aws.String(versionId),
+		Retention: &types.ObjectLockRetention{Mode: types.ObjectLockRetentionModeCompliance, RetainUntilDate: aws.Time(until)},
+	}
+	if bypass {
+		in.BypassGovernanceRetention = aws.Bool(true)
+	}
+	_, err := env.Client.PutObjectRetention(ctx, in)
+	return err
+}
+
+// waitPast blocks until until has passed, with a margin for a provider whose
+// clock runs a little behind ours.
+func waitPast(ctx context.Context, until time.Time) {
+	d := time.Until(until) + 3*time.Second
+	if d <= 0 {
+		return
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	}
+}
+
+// complianceCleanup waits for the retention that ends at *until to end, then
+// removes every version of key. until is a pointer so that a test that
+// extends the retention moves the wait with it.
+func complianceCleanup(ctx context.Context, env *Env, key string, until *time.Time) {
+	waitPast(ctx, *until)
+	lockCleanup(ctx, env, key)
+}
+
+// deleteAfterRetention deletes a version whose COMPLIANCE retention has ended
+// and checks that it is gone. The delete is retried for a short time: the
+// provider decides by its own clock when the retention has ended.
+func deleteAfterRetention(ctx context.Context, env *Env, key, versionId string) TestResult {
+	r := eventually(ctx, propagation, func() TestResult {
+		if _, err := env.Client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket: aws.String(env.LockBucket), Key: aws.String(key), VersionId: aws.String(versionId),
+		}); err != nil {
+			return Fail("DeleteObject after the COMPLIANCE retention ended: " + err.Error())
+		}
+		return Pass()
+	})
+	if r.Status != StatusPass {
+		return r
+	}
+	ok, err := versionExists(ctx, env, key, versionId)
+	if err != nil {
+		return Fail("reading the version back: " + err.Error())
+	}
+	if ok {
+		return Fail("the version is still there after a delete that followed the end of its COMPLIANCE retention")
+	}
+	return Pass()
+}
+
+// PutObjectRetention sets a COMPLIANCE retention that GetObjectRetention and
+// HeadObject report. A later date extends it, and once it has ended the
+// version is deleted like any other.
+func testPutObjectRetentionCompliance(ctx context.Context, env *Env) TestResult {
+	if r := needLock(env); r != nil {
+		return *r
+	}
+	key := "lock-compliance-retention"
+	until := retainFor(complianceWindow)
+	defer complianceCleanup(ctx, env, key, &until)
+	v, err := lockPut(ctx, env, key)
+	if err != nil {
+		return Error("setup: " + err.Error())
+	}
+	if err := setCompliance(ctx, env, key, v, until, false); err != nil {
+		return Fail("PutObjectRetention with COMPLIANCE: " + err.Error())
+	}
+	if r := checkRetentionMode(ctx, env, key, v, types.ObjectLockRetentionModeCompliance, until); r.Status != StatusPass {
+		return r
+	}
+	head, err := env.Client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(env.LockBucket), Key: aws.String(key), VersionId: aws.String(v),
+	})
+	if err != nil {
+		return Fail("HeadObject: " + err.Error())
+	}
+	if head.ObjectLockMode != types.ObjectLockModeCompliance {
+		return Fail(fmt.Sprintf("HeadObject x-amz-object-lock-mode %q, want COMPLIANCE", head.ObjectLockMode))
+	}
+	if got := aws.ToTime(head.ObjectLockRetainUntilDate).UTC().Truncate(time.Second); !got.Equal(until) {
+		return Fail(fmt.Sprintf("HeadObject x-amz-object-lock-retain-until-date %s, want %s", got.Format(time.RFC3339), until.Format(time.RFC3339)))
+	}
+	later := until.Add(15 * time.Second)
+	if err := setCompliance(ctx, env, key, v, later, false); err != nil {
+		return Fail("extending a COMPLIANCE retention: " + err.Error())
+	}
+	until = later
+	if r := checkRetentionMode(ctx, env, key, v, types.ObjectLockRetentionModeCompliance, later); r.Status != StatusPass {
+		return r
+	}
+	waitPast(ctx, later)
+	return deleteAfterRetention(ctx, env, key, v)
+}
+
+// A COMPLIANCE retention is not shortened and not changed to GOVERNANCE, with
+// the governance bypass or without it, and the stored retention stays as set.
+func testPutObjectRetentionComplianceNoWeaken(ctx context.Context, env *Env) TestResult {
+	if r := needLock(env); r != nil {
+		return *r
+	}
+	key := "lock-compliance-no-weaken"
+	until := retainFor(complianceWindow)
+	defer complianceCleanup(ctx, env, key, &until)
+	v, err := lockPut(ctx, env, key)
+	if err != nil {
+		return Error("setup: " + err.Error())
+	}
+	if err := setCompliance(ctx, env, key, v, until, false); err != nil {
+		return Fail("PutObjectRetention with COMPLIANCE: " + err.Error())
+	}
+	// The earlier date is taken from the stored one and is only seconds
+	// earlier, so it is still in the future when the request arrives.
+	shorter := until.Add(-5 * time.Second)
+	for _, bypass := range []bool{false, true} {
+		err := setCompliance(ctx, env, key, v, shorter, bypass)
+		what := fmt.Sprintf("shortening a COMPLIANCE retention (bypass=%v)", bypass)
+		if r := expectFailure(err, what, 403, "AccessDenied"); r.Status != StatusPass {
+			return r
+		}
+		err = setGovernance(ctx, env, key, v, until, bypass)
+		what = fmt.Sprintf("changing a COMPLIANCE retention to GOVERNANCE (bypass=%v)", bypass)
+		if r := expectFailure(err, what, 403, "AccessDenied"); r.Status != StatusPass {
+			return r
+		}
+	}
+	if r := checkRetentionMode(ctx, env, key, v, types.ObjectLockRetentionModeCompliance, until); r.Status != StatusPass {
+		return Fail("after the refused changes: " + r.Error)
+	}
+	return Pass()
+}
+
+// The lock headers of a PutObject set a COMPLIANCE retention on the version it
+// writes.
+func testPutObjectComplianceHeaders(ctx context.Context, env *Env) TestResult {
+	if r := needLock(env); r != nil {
+		return *r
+	}
+	key := "lock-compliance-put-headers"
+	until := retainFor(complianceWindow)
+	defer complianceCleanup(ctx, env, key, &until)
+	out, err := env.Client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(env.LockBucket), Key: aws.String(key), Body: strings.NewReader("locked"),
+		ObjectLockMode:            types.ObjectLockModeCompliance,
+		ObjectLockRetainUntilDate: aws.Time(until),
+	})
+	if err != nil {
+		return Fail("PutObject with COMPLIANCE lock headers: " + err.Error())
+	}
+	v := aws.ToString(out.VersionId)
+	if v == "" {
+		return Fail("PutObject returned no version id")
+	}
+	return checkRetentionMode(ctx, env, key, v, types.ObjectLockRetentionModeCompliance, until)
+}
+
+// A version under COMPLIANCE retention cannot be deleted, with the governance
+// bypass or without it. A delete that names no version still adds a delete
+// marker and removes nothing. Once the retention has ended the version is
+// deleted.
+func testDeleteObjectComplianceLocked(ctx context.Context, env *Env) TestResult {
+	if r := needLock(env); r != nil {
+		return *r
+	}
+	key := "lock-compliance-delete"
+	until := retainFor(complianceWindow)
+	defer complianceCleanup(ctx, env, key, &until)
+	v, err := lockPut(ctx, env, key)
+	if err != nil {
+		return Error("setup: " + err.Error())
+	}
+	if err := setCompliance(ctx, env, key, v, until, false); err != nil {
+		return Error("setup: PutObjectRetention with COMPLIANCE: " + err.Error())
+	}
+	for _, bypass := range []bool{false, true} {
+		in := &s3.DeleteObjectInput{Bucket: aws.String(env.LockBucket), Key: aws.String(key), VersionId: aws.String(v)}
+		if bypass {
+			in.BypassGovernanceRetention = aws.Bool(true)
+		}
+		_, err := env.Client.DeleteObject(ctx, in)
+		what := fmt.Sprintf("DeleteObject of a version under COMPLIANCE retention (bypass=%v)", bypass)
+		if r := expectFailure(err, what, 403, "AccessDenied"); r.Status != StatusPass {
+			return r
+		}
+	}
+	out, err := env.Client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(env.LockBucket), Key: aws.String(key),
+	})
+	if err != nil {
+		return Fail("DeleteObject without a version id on a locked object: " + err.Error())
+	}
+	if !aws.ToBool(out.DeleteMarker) {
+		return Fail("DeleteObject without a version id on a locked object did not report a delete marker")
+	}
+	if ok, err := versionExists(ctx, env, key, v); err != nil || !ok {
+		return Fail(fmt.Sprintf("the locked version is not readable after the deletes (exists=%v, err=%v)", ok, err))
+	}
+	waitPast(ctx, until)
+	return deleteAfterRetention(ctx, env, key, v)
+}
+
+// DeleteObjects with the governance bypass reports a version under COMPLIANCE
+// retention as an AccessDenied error and leaves it in place.
+func testDeleteObjectsComplianceLocked(ctx context.Context, env *Env) TestResult {
+	if r := needLock(env); r != nil {
+		return *r
+	}
+	key := "lock-compliance-multi"
+	until := retainFor(complianceWindow)
+	defer complianceCleanup(ctx, env, key, &until)
+	v, err := lockPut(ctx, env, key)
+	if err != nil {
+		return Error("setup: " + err.Error())
+	}
+	if err := setCompliance(ctx, env, key, v, until, false); err != nil {
+		return Error("setup: PutObjectRetention with COMPLIANCE: " + err.Error())
+	}
+	out, err := env.Client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		Bucket:                    aws.String(env.LockBucket),
+		Delete:                    &types.Delete{Objects: []types.ObjectIdentifier{{Key: aws.String(key), VersionId: aws.String(v)}}},
+		BypassGovernanceRetention: aws.Bool(true),
+	})
+	if err != nil {
+		return Fail("DeleteObjects: " + err.Error())
+	}
+	if len(out.Errors) != 1 || aws.ToString(out.Errors[0].Key) != key || aws.ToString(out.Errors[0].Code) != "AccessDenied" {
+		return Fail(fmt.Sprintf("expected one AccessDenied error for %s, got %d errors: %+v", key, len(out.Errors), describeDeleteErrors(out.Errors)))
+	}
+	if ok, err := versionExists(ctx, env, key, v); err != nil || !ok {
+		return Fail(fmt.Sprintf("the locked version is not readable after DeleteObjects (exists=%v, err=%v)", ok, err))
+	}
+	return Pass()
+}
+
+// A COMPLIANCE default retention set with PutObjectLockConfiguration is read
+// back. A default lasts one day at the least and nothing removes the
+// retention it gives a version, so the test sets it on a bucket of its own and
+// writes no object there: the default is removed and the bucket deleted before
+// the test returns.
+func testPutObjectLockConfigurationComplianceDefault(ctx context.Context, env *Env) TestResult {
+	if r := needLock(env); r != nil {
+		return *r
+	}
+	bucket := env.LockBucket + "c"
+	if _, err := env.Client.CreateBucket(ctx, &s3.CreateBucketInput{
+		Bucket: aws.String(bucket), ObjectLockEnabledForBucket: aws.Bool(true),
+	}); err != nil {
+		return Error("setup: CreateBucket with Object Lock: " + err.Error())
+	}
+	put := func(rule *types.ObjectLockRule) error {
+		_, err := env.Client.PutObjectLockConfiguration(ctx, &s3.PutObjectLockConfigurationInput{
+			Bucket: aws.String(bucket),
+			ObjectLockConfiguration: &types.ObjectLockConfiguration{
+				ObjectLockEnabled: types.ObjectLockEnabledEnabled, Rule: rule,
+			},
+		})
+		return err
+	}
+	defer func() {
+		_ = put(nil)
+		_, _ = env.Client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(bucket)})
+	}()
+	// The new bucket's configuration may take a moment to be there.
+	r := eventually(ctx, propagation, func() TestResult {
+		err := put(&types.ObjectLockRule{DefaultRetention: &types.DefaultRetention{
+			Mode: types.ObjectLockRetentionModeCompliance, Days: aws.Int32(1),
+		}})
+		if err == nil {
+			return Pass()
+		}
+		if code := errCode(err); code != "NoSuchBucket" && code != "ObjectLockConfigurationNotFoundError" {
+			return FailFinal("PutObjectLockConfiguration with a COMPLIANCE default: " + err.Error())
+		}
+		return Fail("PutObjectLockConfiguration with a COMPLIANCE default: " + err.Error())
+	})
+	if r.Status != StatusPass {
+		return r
+	}
+	return eventually(ctx, propagation, func() TestResult {
+		out, err := env.Client.GetObjectLockConfiguration(ctx, &s3.GetObjectLockConfigurationInput{Bucket: aws.String(bucket)})
+		if err != nil {
+			return Fail("GetObjectLockConfiguration: " + err.Error())
+		}
+		cfg := out.ObjectLockConfiguration
+		if cfg == nil || cfg.Rule == nil || cfg.Rule.DefaultRetention == nil {
+			return Fail("no default retention read back")
+		}
+		d := cfg.Rule.DefaultRetention
+		if d.Mode != types.ObjectLockRetentionModeCompliance || aws.ToInt32(d.Days) != 1 || d.Years != nil {
+			return Fail(fmt.Sprintf("default retention read back as mode=%q days=%d years=%v", d.Mode, aws.ToInt32(d.Days), d.Years))
 		}
 		return Pass()
 	})
