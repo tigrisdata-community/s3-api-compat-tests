@@ -557,6 +557,31 @@ func testDeleteObjectLegalHold(ctx context.Context, env *Env) TestResult {
 	return Pass()
 }
 
+// waitNoDefaultRetention writes versions of key until three in a row carry no
+// retention, or the propagation time has passed. A removed default retention
+// may still reach writes for a short time, and a later test that writes a
+// version expects it to carry none.
+func waitNoDefaultRetention(ctx context.Context, env *Env, key string) {
+	clean := 0
+	eventually(ctx, propagation, func() TestResult {
+		v, err := lockPut(ctx, env, key)
+		if err != nil {
+			return Fail("PutObject: " + err.Error())
+		}
+		out, err := env.Client.GetObjectRetention(ctx, &s3.GetObjectRetentionInput{
+			Bucket: aws.String(env.LockBucket), Key: aws.String(key), VersionId: aws.String(v),
+		})
+		if err == nil && out.Retention != nil && out.Retention.Mode != "" {
+			clean = 0
+			return Fail("a new version still carries the removed default retention")
+		}
+		if clean++; clean < 3 {
+			return Fail("waiting for more versions without a retention")
+		}
+		return Pass()
+	})
+}
+
 // A default retention set with PutObjectLockConfiguration is read back and is
 // applied to a version written without lock headers. The test removes the
 // default again before it returns.
@@ -580,7 +605,10 @@ func testPutObjectLockConfigurationDefaultRetention(ctx context.Context, env *En
 	}}); err != nil {
 		return Fail("PutObjectLockConfiguration: " + err.Error())
 	}
-	defer func() { _ = put(nil) }()
+	defer func() {
+		_ = put(nil)
+		waitNoDefaultRetention(ctx, env, key)
+	}()
 
 	r := eventually(ctx, propagation, func() TestResult {
 		out, err := env.Client.GetObjectLockConfiguration(ctx, &s3.GetObjectLockConfigurationInput{Bucket: aws.String(env.LockBucket)})
