@@ -560,20 +560,26 @@ func testDeleteObjectLegalHold(ctx context.Context, env *Env) TestResult {
 // waitNoDefaultRetention writes versions of key until three in a row carry no
 // retention, or the propagation time has passed. A removed default retention
 // may still reach writes for a short time, and a later test that writes a
-// version expects it to carry none.
-func waitNoDefaultRetention(ctx context.Context, env *Env, key string) {
+// version expects it to carry none. Only a confirmed absence counts: a write
+// or read that fails for another reason starts the count again.
+func waitNoDefaultRetention(ctx context.Context, env *Env, key string) TestResult {
 	clean := 0
-	eventually(ctx, propagation, func() TestResult {
+	return eventually(ctx, propagation, func() TestResult {
 		v, err := lockPut(ctx, env, key)
 		if err != nil {
-			return Fail("PutObject: " + err.Error())
+			clean = 0
+			return Fail("PutObject after the default retention was removed: " + err.Error())
 		}
 		out, err := env.Client.GetObjectRetention(ctx, &s3.GetObjectRetentionInput{
 			Bucket: aws.String(env.LockBucket), Key: aws.String(key), VersionId: aws.String(v),
 		})
-		if err == nil && out.Retention != nil && out.Retention.Mode != "" {
+		switch {
+		case err != nil && errCode(err) != "NoSuchObjectLockConfiguration":
 			clean = 0
-			return Fail("a new version still carries the removed default retention")
+			return Fail("GetObjectRetention after the default retention was removed: " + err.Error())
+		case err == nil && out.Retention != nil && out.Retention.Mode != "":
+			clean = 0
+			return Fail("a new version still carries the default retention after it was removed")
 		}
 		if clean++; clean < 3 {
 			return Fail("waiting for more versions without a retention")
@@ -585,7 +591,7 @@ func waitNoDefaultRetention(ctx context.Context, env *Env, key string) {
 // A default retention set with PutObjectLockConfiguration is read back and is
 // applied to a version written without lock headers. The test removes the
 // default again before it returns.
-func testPutObjectLockConfigurationDefaultRetention(ctx context.Context, env *Env) TestResult {
+func testPutObjectLockConfigurationDefaultRetention(ctx context.Context, env *Env) (result TestResult) {
 	if r := needLock(env); r != nil {
 		return *r
 	}
@@ -606,8 +612,15 @@ func testPutObjectLockConfigurationDefaultRetention(ctx context.Context, env *En
 		return Fail("PutObjectLockConfiguration: " + err.Error())
 	}
 	defer func() {
-		_ = put(nil)
-		waitNoDefaultRetention(ctx, env, key)
+		if err := put(nil); err != nil {
+			if result.Status == StatusPass {
+				result = Fail("removing the default retention: " + err.Error())
+			}
+			return
+		}
+		if r := waitNoDefaultRetention(ctx, env, key); r.Status != StatusPass && result.Status == StatusPass {
+			result = r
+		}
 	}()
 
 	r := eventually(ctx, propagation, func() TestResult {
