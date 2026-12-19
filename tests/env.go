@@ -21,6 +21,10 @@ type Env struct {
 	Provider      string
 	Region        string
 
+	// BucketStorageClass is the default storage class the run's buckets were
+	// created with. Empty means the provider's own default.
+	BucketStorageClass string
+
 	// VersionedBucket is a second bucket with object versioning enabled, created
 	// the way the provider supports (PutBucketVersioning on AWS, a creation
 	// header on Tigris). Empty when the provider could not create one; the

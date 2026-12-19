@@ -48,6 +48,10 @@ type Provider struct {
 	// creation-time bucket settings that have no field in the S3 API.
 	CreateBucketHeaders map[string]string
 
+	// BucketStorageClass is the default storage class CreateBucketHeaders give
+	// the buckets of a run. Empty means the provider's own default.
+	BucketStorageClass string
+
 	// HasSTS says the provider serves the AWS STS query API, which mints the
 	// temporary credentials the sts category signs S3 requests with.
 	// STSEndpoint is where; empty means the AWS endpoint of the region.
@@ -300,6 +304,7 @@ func LoadProviders(names []string) []Provider {
 			// Versioning is a creation-time property on Tigris.
 			VersionedBucketHeaders: map[string]string{"X-Tigris-Enable-Snapshot": "true"},
 			CreateBucketHeaders:    tigrisCreateBucketHeaders(),
+			BucketStorageClass:     os.Getenv("TIGRIS_BUCKET_STORAGE_CLASS"),
 			HasSTS:                 true,
 			STSEndpoint:            envOr("TIGRIS_STS_ENDPOINT", "https://sts.storage.dev"),
 		},
