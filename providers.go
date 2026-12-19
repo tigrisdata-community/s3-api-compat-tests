@@ -294,7 +294,7 @@ func LoadProviders(names []string) []Provider {
 			Name:      "tigris",
 			Endpoint:  envOr("TIGRIS_ENDPOINT", "https://t3.storage.dev"),
 			Region:    "auto",
-			PathStyle: false,
+			PathStyle: os.Getenv("TIGRIS_PATH_STYLE") == "true",
 			AccessKey: firstEnv("TIGRIS_ACCESS_KEY_ID", "TIGRIS_STORAGE_ACCESS_KEY_ID"),
 			SecretKey: firstEnv("TIGRIS_SECRET_ACCESS_KEY", "TIGRIS_STORAGE_SECRET_ACCESS_KEY"),
 			// Versioning is a creation-time property on Tigris.
