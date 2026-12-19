@@ -813,12 +813,19 @@ func testPutObjectSSES3(ctx context.Context, env *Env) TestResult {
 // not used because S3 omits the header for it, which would hide a provider that
 // ignores the class.
 func testPutObjectStorageClass(ctx context.Context, env *Env) TestResult {
+	// Ask for a class the bucket does not default to, so that a provider
+	// which ignores the request's class cannot pass.
+	class := types.StorageClassStandardIa
+	if env.BucketStorageClass == string(class) {
+		class = types.StorageClassGlacierIr
+	}
+
 	key := "test-storage-class"
 	_, err := env.Client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:       aws.String(env.Bucket),
 		Key:          aws.String(key),
 		Body:         strings.NewReader("storage class test"),
-		StorageClass: types.StorageClassStandardIa,
+		StorageClass: class,
 	})
 	if err != nil {
 		return Fail(err.Error())
@@ -829,8 +836,8 @@ func testPutObjectStorageClass(ctx context.Context, env *Env) TestResult {
 	if err != nil {
 		return Fail("head: " + err.Error())
 	}
-	if head.StorageClass != types.StorageClassStandardIa {
-		return Fail(fmt.Sprintf("expected STANDARD_IA, got %q", head.StorageClass))
+	if head.StorageClass != class {
+		return Fail(fmt.Sprintf("expected %s, got %q", class, head.StorageClass))
 	}
 	return Pass()
 }

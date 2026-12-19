@@ -27,7 +27,10 @@ cp .env.example .env
 # Tigris
 TIGRIS_ACCESS_KEY_ID=
 TIGRIS_SECRET_ACCESS_KEY=
+TIGRIS_ENDPOINT=                 # optional, defaults to https://t3.storage.dev
+TIGRIS_PATH_STYLE=               # optional, true for path-style requests
 TIGRIS_STS_ENDPOINT=             # optional, defaults to https://sts.storage.dev
+TIGRIS_BUCKET_STORAGE_CLASS=     # optional, default storage class of the buckets a run creates
 
 # AWS S3
 AWS_S3_ACCESS_KEY_ID=

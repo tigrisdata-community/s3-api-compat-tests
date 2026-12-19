@@ -106,6 +106,8 @@ func runProvider(ctx context.Context, p *Provider) ProviderReport {
 		Bucket:        bucket,
 		Provider:      p.Name,
 		Region:        p.Region,
+
+		BucketStorageClass: p.BucketStorageClass,
 	}
 
 	// The sts category mints temporary credentials and signs S3 requests with

@@ -44,6 +44,14 @@ type Provider struct {
 	// PutBucketVersioning after creating the bucket.
 	VersionedBucketHeaders map[string]string
 
+	// CreateBucketHeaders are sent with every CreateBucket request, for
+	// creation-time bucket settings that have no field in the S3 API.
+	CreateBucketHeaders map[string]string
+
+	// BucketStorageClass is the default storage class CreateBucketHeaders give
+	// the buckets of a run. Empty means the provider's own default.
+	BucketStorageClass string
+
 	// HasSTS says the provider serves the AWS STS query API, which mints the
 	// temporary credentials the sts category signs S3 requests with.
 	// STSEndpoint is where; empty means the AWS endpoint of the region.
@@ -93,6 +101,25 @@ func (stripSDKHeadersMiddleware) HandleFinalize(
 	return next.HandleFinalize(ctx, in)
 }
 
+// createBucketHeadersMiddleware adds fixed headers to CreateBucket requests.
+// It runs in Build, so the signer covers the headers.
+type createBucketHeadersMiddleware struct {
+	headers map[string]string
+}
+
+func (createBucketHeadersMiddleware) ID() string { return "CreateBucketHeaders" }
+
+func (m createBucketHeadersMiddleware) HandleBuild(
+	ctx context.Context, in middleware.BuildInput, next middleware.BuildHandler,
+) (middleware.BuildOutput, middleware.Metadata, error) {
+	if req, ok := in.Request.(*smithyhttp.Request); ok && middleware.GetOperationName(ctx) == "CreateBucket" {
+		for k, v := range m.headers {
+			req.Header.Set(k, v)
+		}
+	}
+	return next.HandleBuild(ctx, in)
+}
+
 // NewClient builds an s3.Client for this provider.
 func (p *Provider) NewClient(ctx context.Context) (*s3.Client, error) {
 	return p.newClient(ctx, p.AccessKey, p.SecretKey, "")
@@ -128,6 +155,11 @@ func (p *Provider) newClient(ctx context.Context, accessKey, secretKey, sessionT
 		if p.ChecksumsOnlyWhenRequired {
 			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 			o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
+		}
+		if len(p.CreateBucketHeaders) > 0 {
+			o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+				return stack.Build.Add(createBucketHeadersMiddleware{headers: p.CreateBucketHeaders}, middleware.After)
+			})
 		}
 		if p.StripSDKHeaders {
 			o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
@@ -248,19 +280,31 @@ func (p *Provider) CreateLockBucket(ctx context.Context, client *s3.Client, name
 	}
 }
 
+// tigrisCreateBucketHeaders returns the default storage class header for the
+// buckets a run creates, when TIGRIS_BUCKET_STORAGE_CLASS names one.
+func tigrisCreateBucketHeaders() map[string]string {
+	class := os.Getenv("TIGRIS_BUCKET_STORAGE_CLASS")
+	if class == "" {
+		return nil
+	}
+	return map[string]string{"X-Amz-Storage-Class": class}
+}
+
 // LoadProviders reads env vars and returns providers that have credentials configured.
 // If names is non-empty, only those named providers are returned.
 func LoadProviders(names []string) []Provider {
 	all := []Provider{
 		{
 			Name:      "tigris",
-			Endpoint:  "https://t3.storage.dev",
+			Endpoint:  envOr("TIGRIS_ENDPOINT", "https://t3.storage.dev"),
 			Region:    "auto",
-			PathStyle: false,
+			PathStyle: os.Getenv("TIGRIS_PATH_STYLE") == "true",
 			AccessKey: firstEnv("TIGRIS_ACCESS_KEY_ID", "TIGRIS_STORAGE_ACCESS_KEY_ID"),
 			SecretKey: firstEnv("TIGRIS_SECRET_ACCESS_KEY", "TIGRIS_STORAGE_SECRET_ACCESS_KEY"),
 			// Versioning is a creation-time property on Tigris.
 			VersionedBucketHeaders: map[string]string{"X-Tigris-Enable-Snapshot": "true"},
+			CreateBucketHeaders:    tigrisCreateBucketHeaders(),
+			BucketStorageClass:     os.Getenv("TIGRIS_BUCKET_STORAGE_CLASS"),
 			HasSTS:                 true,
 			STSEndpoint:            envOr("TIGRIS_STS_ENDPOINT", "https://sts.storage.dev"),
 		},
